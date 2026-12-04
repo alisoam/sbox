@@ -149,6 +149,9 @@ short flags; attached short values such as `-bPATH` remain supported.
   duplicated fds so bwrap's per-operation closes cannot invalidate later mounts.
 - System trees, private work dirs and runtime sockets use path-based mounts.
   Old bwrap uses path-based user mounts with a loud TOCTOU note.
+- Protect the roots of $HOME, ~/.ssh, ~/.config and ~/.local from direct binds
+  and overlays, including resolved symlink targets. Individual children go
+  through normal validation. --home explicitly exposes the whole home.
 - Refuse binds covering protected paths and all descendants of /proc, /sys and
   /dev. The resolved XDG_RUNTIME_DIR is a protected root even outside /run.
 - Match known control sockets/directories in BOTH directions after realpath:

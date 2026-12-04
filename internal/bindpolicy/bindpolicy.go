@@ -9,7 +9,8 @@
 //
 //   - Whatever these paths really point at is handed to the sandbox. A
 //     bind is refused when it COVERS a protected path (SYSTEM_DIRS, the
-//     resolved $HOME, /run/user[/<uid>], the resolved $XDG_RUNTIME_DIR —
+//     resolved $HOME, its .ssh, .config and .local roots,
+//     /run/user[/<uid>], the resolved $XDG_RUNTIME_DIR —
 //     a writable system dir, or ground hiding /run/proxy.sock), lies
 //     INSIDE /proc, /sys or /dev (NO_DESCEND_ROOTS: host pseudo-fs ground
 //     — /proc/<pid>/root, /proc/<pid>/fd and /dev/pts resolve in the HOST
@@ -158,8 +159,9 @@ func homeDir() string {
 func uid() string { return strconv.Itoa(os.Getuid()) }
 
 // ProtectedPaths are the paths a user-supplied bind (or the cwd bind)
-// must never cover: the system dirs, the resolved $HOME, and the user
-// runtime dir — as a ROOT: when $XDG_RUNTIME_DIR lives outside /run
+// must never cover: system dirs, the resolved $HOME, its .ssh, .config
+// and .local roots (including their symlink targets), and the user
+// runtime dir. When $XDG_RUNTIME_DIR lives outside /run
 // (some distros put it in $HOME or /tmp), an ANCESTOR bind of it is not
 // caught by the runtime-root shape rule and would otherwise depend on
 // the socket scan happening to find a socket in time.
@@ -168,7 +170,15 @@ func ProtectedPaths(home string) []string {
 	for _, d := range SystemDirs {
 		set[d] = true
 	}
-	set[RealPath(home)] = true
+	realHome := RealPath(home)
+	set[realHome] = true
+	if home != "" && realHome != "" {
+		for _, name := range []string{".ssh", ".config", ".local"} {
+			root := filepath.Join(realHome, name)
+			set[root] = true
+			set[RealPath(root)] = true
+		}
+	}
 	set["/run/user"] = true
 	set["/run/user/"+uid()] = true
 	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {

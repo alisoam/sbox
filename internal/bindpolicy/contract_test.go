@@ -85,6 +85,55 @@ func TestValidateBindSourceContract(t *testing.T) {
 	}
 }
 
+func TestProtectedHomeDirectories(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	ssh := filepath.Join(home, ".ssh")
+	local := filepath.Join(home, ".local")
+	config := filepath.Join(home, ".config")
+	external := filepath.Join(dir, "external")
+	configTarget := filepath.Join(external, "config")
+	state := filepath.Join(local, "state")
+	knownHosts := filepath.Join(ssh, "known_hosts")
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	for _, path := range []string{ssh, state, configTarget} {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(configTarget, config); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(knownHosts, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pinner := NewPinner(true)
+	defer pinner.Close()
+	for _, path := range []string{ssh, local, config, configTarget, external} {
+		for _, opts := range []*cliutil.Options{
+			{Bind: []string{path}},
+			{RoBind: []string{path}},
+			{BindSocket: []string{path}},
+		} {
+			if _, err := CheckBindPaths(opts, home, pinner, nil); err == nil ||
+				!strings.Contains(err.Error(), "covers protected path(s)") {
+				t.Errorf("bind of %q with %+v: %v, want protected-path refusal", path, opts, err)
+			}
+		}
+		if _, err := CheckOverlays(&cliutil.Options{Overlay: []string{path}}, home, pinner, nil, nil); err == nil ||
+			!strings.Contains(err.Error(), "covers protected path(s)") {
+			t.Errorf("overlay of %q: %v, want protected-path refusal", path, err)
+		}
+	}
+	if _, err := CheckBindPaths(&cliutil.Options{RoBind: []string{knownHosts}}, home, pinner, nil); err != nil {
+		t.Errorf("read-only bind of known_hosts: %v", err)
+	}
+	if _, err := CheckOverlays(&cliutil.Options{Overlay: []string{state}}, home, pinner, nil, nil); err != nil {
+		t.Errorf("overlay of .local/state: %v", err)
+	}
+}
+
 func chdirForTest(t *testing.T, path string) {
 	t.Helper()
 	old := mustCwd(t)

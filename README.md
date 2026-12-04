@@ -66,8 +66,8 @@ Everything after the first positional (or `--`) is the sandboxed command.
 | `-A, --allow-file FILE` | File with allow entries, one per line, `#` comments. Repeatable. |
 | `-L, --local-forward SPEC` | Listen on the host and forward TCP to a sandbox service. Repeatable. |
 | `-R, --remote-forward SPEC` | Listen in the sandbox and forward TCP to a host-side destination. Repeatable. |
-| `-b, --bind PATH` | Bind `PATH` read-write into the sandbox. Repeatable. |
-| `-r, --ro-bind PATH` | Bind `PATH` read-only. Repeatable. |
+| `-b, --bind PATH` | Bind `PATH` read-write into the sandbox. Protected roots include `$HOME`, `~/.ssh`, `~/.config` and `~/.local`. With `--home`, `-b "$HOME"` is allowed. Repeatable. |
+| `-r, --ro-bind PATH` | Bind `PATH` read-only. Protected roots include `$HOME`, `~/.ssh`, `~/.config` and `~/.local`. Repeatable. |
 | `--bind-socket PATH` | Explicit opt-in to bind a socket, a runtime-dir path, or a socket-bearing directory that `-b`/`-r` refuse by default. **Read-only** for socket files and `/run`/`$XDG_RUNTIME_DIR` paths (connect-only — *never* read-write: `-b PATH --bind-socket PATH` is refused too); **read-write** for a plain directory (socket-bearing project dirs — `puma.sock`, `.s.PGSQL.5432`, `.git/fsmonitor--daemon.ipc`; combine with `-r PATH` for read-only; rw does let the sandbox replace the sockets inside it — the intended trade-off, since such dirs need writes). Repeatable; known control sockets, protected paths and anything inside `/proc`, `/sys` or `/dev` stay refused. |
 | `--overlay PATH` | Mount an existing directory at its resolved path as a **disposable writable view**: reads see the real tree; creates, edits, deletes, renames, chmods and links stay in private storage that vanishes on exit. Repeatable. Sources use bind validation (protected paths, control sockets, socket-bearing trees and runtime dirs are refused, with **no opt-in**), cannot overlap `--home` or explicit binds, and cannot duplicate or nest. An overlay covering cwd replaces its automatic mount; cwd outside all overlays mounts **read-only** (`-b "$PWD"` opts back in). Requires non-setuid bwrap with overlay and fd-bind support, plus unprivileged overlayfs. The selected mode is probed before launch. |
 | `--overlay-mode MODE` | `staged` (default): two bwrap levels, sources pinned through mount time, shared storage cap. `single`: one bwrap using `--tmp-overlay`; sources are validated but **reopened by pathname**, so concurrent host swaps can redirect a mount. Single mode warns on each run and has only the kernel default tmpfs limit; it rejects `--overlay-size`. Applies to all overlays. Neither mode falls back to the other. |
@@ -431,6 +431,13 @@ or silently falls back to a different workspace mode.
   produces a loud warning naming the paths — in **both directions**, so
   `-b ~/.local/bin/mytool` (a file on your PATH) warns exactly like
   `-b ~/.local/bin`. Prefer `-r` or a narrower bind.
+- **Whole home directories expose credentials and application state.**
+  Direct binds and overlays refuse sources covering `$HOME`, `~/.ssh`,
+  `~/.config` or `~/.local`, including the resolved roots of symlinked
+  directories. The exception is `--home -b "$HOME"`, where the read-write
+  bind resolves to exactly the home directory. Individual files and
+  subdirectories can pass normal bind
+  validation, for example `-r ~/.ssh/known_hosts` or `-r ~/.config/nvim`.
 - **Bind validation cannot be raced**: validation is fd-first — user
   binds, the cwd mount and `--home` are resolved to realpaths, pinned as
   `O_PATH` descriptors (component-by-component `openat` walk that
@@ -506,11 +513,9 @@ or silently falls back to a different workspace mode.
 
 Design trade-offs, not bugs:
 
-- `-b`/`-r` binds are only refused when they cover a protected path (system
-  dirs, `$HOME`, `/run/user/<uid>`), lie inside `/proc`/`/sys`/`/dev`, or
-  are socket-shaped; anything else you bind is handed over as
-  requested — including the launcher's `/tmp/sbox.*` work directory. Upstream
-  credentials remain in memory.
+- `-b`/`-r` enforce the protected-path and socket rules above. Other
+  paths are handed over as requested, including the launcher's
+  `/tmp/sbox.*` work directory. Upstream credentials remain in memory.
 - No resource limits (CPU/memory/PID/fds) inside the sandbox; the boundary is
   bwrap's namespaces plus the seccomp deny-list. `--overlay-size` bounds only
   the overlay writable store, not process memory.

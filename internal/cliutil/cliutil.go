@@ -622,6 +622,12 @@ Notes:
     --bind-socket "$PWD" opts a socket-bearing cwd back in READ-WRITE
     when it is a plain directory (connect-only ground opts back in
     read-only; -r "$PWD" --bind-socket "$PWD" forces read-only).
+  - Binds and overlays refuse sources covering $HOME, ~/.ssh, ~/.config
+    or ~/.local, including resolved roots of symlinked directories.
+    With --home, -b "$HOME" is allowed when the source resolves to the
+    home directory itself.
+    Bind individual files or subdirectories such as ~/.ssh/known_hosts
+    or ~/.config/nvim.
   - Explicit -b/-r binds overlay the automatic cwd mount when they cover
     it: -r "$PWD" from inside the directory gives a read-only cwd, and
     likewise -b over --ro-cwd gives read-write (the explicit flag wins).
@@ -746,6 +752,9 @@ options:
                         count for their whole port) are refused.
   -b, --bind PATH       Bind PATH read-write at the same location. Repeatable.
   -r, --ro-bind PATH    Bind PATH read-only at the same location. Repeatable.
+                        Both refuse sources covering $HOME, ~/.ssh,
+                        ~/.config or ~/.local. With --home, -b "$HOME"
+                        is allowed for the home directory itself.
   --bind-socket PATH    Bind PATH even though it is a socket or lives under
                         /run, /var/run or $XDG_RUNTIME_DIR (refused by
                         default: control sockets there are full host escapes).

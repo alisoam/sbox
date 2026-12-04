@@ -45,9 +45,8 @@ func ValidateBindSource(pinner *Pinner, label, p string, opts *cliutil.Options,
 
 	realHome := RealPath(home)
 	rp = RealPath(p)
-	// -b $HOME together with --home re-binds what --home binds anyway:
-	// exempt from ALL socket checks (but the risk surfaces in the --home
-	// note, so it is never silent).
+	// With --home, an explicit read-write bind of exactly the resolved
+	// home re-binds the same tree. The --home note covers socket exposure.
 	exempt := label == "--bind" && opts.Home && rp == realHome
 
 	// String-only rules FIRST (pure prefix matching, no filesystem
@@ -57,12 +56,12 @@ func ValidateBindSource(pinner *Pinner, label, p string, opts *cliutil.Options,
 		var hits []string
 		for _, q := range ProtectedPaths(home) {
 			if Covers(rp, q) {
-				hits = append(hits, q)
+				hits = append(hits, strconv.Quote(q))
 			}
 		}
 		if len(hits) > 0 {
 			sort.Strings(hits)
-			refusal = fmt.Sprintf("%s %s covers protected path(s): %s", label, p, strings.Join(hits, ", "))
+			refusal = fmt.Sprintf("%s %q covers protected path(s): %s", label, p, strings.Join(hits, ", "))
 			if label == "--bind" && rp == realHome {
 				refusal += "; use --home to bind $HOME itself"
 			}
@@ -358,12 +357,12 @@ func CheckOverlays(opts *cliutil.Options, home string, pinner *Pinner,
 		var hits []string
 		for _, q := range ProtectedPaths(home) {
 			if Covers(rp, q) {
-				hits = append(hits, q)
+				hits = append(hits, strconv.Quote(q))
 			}
 		}
 		if len(hits) > 0 {
 			sort.Strings(hits)
-			return nil, fmt.Errorf("--overlay %s covers protected path(s): %s",
+			return nil, fmt.Errorf("--overlay %q covers protected path(s): %s",
 				p, strings.Join(hits, ", "))
 		}
 		for _, r := range NoDescendRoots {

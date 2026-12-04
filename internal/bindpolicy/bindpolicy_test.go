@@ -239,12 +239,12 @@ func TestCheckBindPaths(t *testing.T) {
 		{
 			name:    "system dir -b refused (covers protected)",
 			opts:    &cliutil.Options{Bind: []string{"/etc"}},
-			refusal: "covers protected path(s): /etc",
+			refusal: `covers protected path(s): "/etc"`,
 		},
 		{
 			name:    "/tmp itself refused (in SYSTEM_DIRS)",
 			opts:    &cliutil.Options{Bind: []string{"/tmp"}},
-			refusal: "covers protected path(s): /tmp",
+			refusal: `covers protected path(s): "/tmp"`,
 		},
 		{
 			name:    "$HOME -b refused without --home",

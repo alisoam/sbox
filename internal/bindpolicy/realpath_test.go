@@ -95,9 +95,9 @@ func TestRelativeBindPaths(t *testing.T) {
 				&cliutil.Options{BindSocket: []string{"runtime/later.sock"}}},
 			{"dangling socket alias", "runtime/later.sock", "--ro-bind", "",
 				&cliutil.Options{BindSocket: []string{"alias.sock"}}},
-			{"protected", "", "", "covers protected path(s): /etc",
+			{"protected", "", "", `covers protected path(s): "/etc"`,
 				&cliutil.Options{Bind: []string{"protected"}}},
-			{"relative protected", "", "", "covers protected path(s): /etc",
+			{"relative protected", "", "", `covers protected path(s): "/etc"`,
 				&cliutil.Options{Bind: []string{relativeSystem}}},
 			{"home", "", "", "covers protected path(s)", &cliutil.Options{Bind: []string{"home"}}},
 		} {
