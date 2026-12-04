@@ -4,6 +4,8 @@
 // --_selfprobe flag dispatches the seccomp probe child and takes no value.
 // Overlay mode defaults to staged (pinned mounts and a bounded store); single
 // is an explicit pathname-based alternative without a configured cap, never a fallback.
+// --strict-crlf implies --filter-output; --ssh-agent-confirm implies
+// --ssh-agent (the filtered agent forward).
 // -L and -R select fixed TCP endpoints across the network namespace boundary;
 // rule sets that loop back into a listener are rejected at parse time.
 // Repeated --env flags select host variables or literal values for the sandbox;
@@ -118,6 +120,7 @@ type Options struct {
 	Home             bool
 	Gui              bool
 	SSHAgent         bool
+	SSHAgentConfirm  bool // --ssh-agent-confirm: implies SSHAgent
 	FilterOutput     bool
 	StrictCrlf       bool
 	Upstream         string
@@ -219,7 +222,7 @@ func ParseCLI(argv []string) (*Options, []string, error) {
 					return nil, nil, fmt.Errorf("argument --overlay-size: %v", err)
 				}
 				opts.OverlaySize = n
-			case "ro-cwd", "home", "gui", "ssh-agent", "upstream-insecure", "net", "no-seccomp",
+			case "ro-cwd", "home", "gui", "ssh-agent", "ssh-agent-confirm", "upstream-insecure", "net", "no-seccomp",
 				"filter-output", "strict-crlf", "verbose", "shell", "_selfprobe", "help":
 				if hasInline {
 					return nil, nil, fmt.Errorf("argument --%s: ignored explicit argument %q", name, inline)
@@ -262,6 +265,10 @@ func ParseCLI(argv []string) (*Options, []string, error) {
 	// --strict-crlf always enables output filtering.
 	if opts.StrictCrlf {
 		opts.FilterOutput = true
+	}
+	// --ssh-agent-confirm always enables the (filtered) agent forward.
+	if opts.SSHAgentConfirm {
+		opts.SSHAgent = true
 	}
 	if opts.OverlaySingle && len(opts.Overlay) == 0 {
 		return nil, nil, fmt.Errorf("--overlay-mode single requires --overlay PATH")
@@ -452,6 +459,8 @@ func applyBool(o *Options, name string) {
 		o.Gui = true
 	case "ssh-agent":
 		o.SSHAgent = true
+	case "ssh-agent-confirm":
+		o.SSHAgentConfirm = true
 	case "upstream-insecure":
 		o.UpstreamInsecure = true
 	case "net":
@@ -591,13 +600,26 @@ Notes:
     reaps orphans), and signals sent to pid 1 from inside (kill -TERM 1)
     are ignored unless handled — pid-namespace init semantics. External
     teardown is unaffected.
-  - --ssh-agent forwards $SSH_AUTH_SOCK to /run/ssh-agent.sock (read-only,
-    $SSH_AUTH_SOCK preset). Combined with the injected ssh config, ssh can
-    then authenticate with your keys through the allowlisted proxy. Note
-    the read-only bind limits the socket file, not the agent protocol:
-    sandboxed code can also remove identities from or lock the shared
-    agent (ssh-add -D/-x). Prefer a dedicated agent (ssh-add -c for
-    confirmation, -h for destination constraints) for untrusted work.
+  - --ssh-agent forwards a FILTERED agent socket to /run/ssh-agent.sock
+    (read-only, $SSH_AUTH_SOCK preset): identity listing, signing and the
+    OpenSSH session binding pass through to the host agent; every other
+    operation (add/remove/remove-all, lock/unlock, provider management)
+    is refused locally — the sandbox cannot mutate the shared agent
+    (ssh-add -D/-x fail). One signature at a time per sandbox: a second
+    request while another is pending — including a token touch — fails
+    immediately, and a pending approval dialog is canceled. The host
+    agent's own key policy still applies on top: a touch-required token
+    works without extra setup, and ssh-add -c/-h constraints are
+    enforced by the agent against the forwarded session binding.
+    --ssh-agent-confirm implies --ssh-agent and adds one approval from
+    the host's askpass helper ($SSH_ASKPASS, else an installed
+    ssh-askpass) per signature before it reaches the agent; the prompt
+    shows the key's SHA256 fingerprint, and a missing helper fails the
+    launch. The helper resolves to an absolute host path at startup:
+    a bare name is a $PATH lookup only — $PATH entries naming the
+    current directory are refused, so a checkout's local ssh-askpass
+    never becomes the approval dialog. Confirmation never bypasses
+    the host agent's own policy.
   - Proxied mode installs /etc/ssh/ssh_config with a ProxyCommand (socat
     HTTP-CONNECT through 127.0.0.1:1080): ssh/scp/sftp/git-over-ssh ride the
     allowlist without extra flags. ~/.ssh/config is read first and wins
@@ -725,7 +747,8 @@ const Usage = `usage: sbox [-h] [-a HOST] [-A FILE] [-b PATH] [-r PATH] [--bind-
             [-L SPEC] [-R SPEC] [--env NAME[=VALUE]]
             [--overlay PATH] [--overlay-mode MODE] [--overlay-size SIZE]
             [--ro-cwd] [--home] [--gui]
-            [--ssh-agent] [--filter-output] [--strict-crlf] [--upstream URL]
+            [--ssh-agent] [--ssh-agent-confirm] [--filter-output]
+            [--strict-crlf] [--upstream URL]
             [--upstream-insecure] [--net] [--no-seccomp] [-v] [--shell]
 
 ` + Description + `
@@ -808,13 +831,28 @@ options:
   --gui                 Pass through Wayland/X11 sockets. X11 is effectively
                         an escape: clients can log keys, capture the screen
                         and inject input (XTEST) — treat it as unsandboxed.
-  --ssh-agent           Forward the host SSH agent socket ($SSH_AUTH_SOCK)
-                        into the sandbox, read-only, at /run/ssh-agent.sock.
-                        Anything in the sandbox can then sign with every key
-                        loaded in the agent, and the agent protocol also lets
-                        it remove identities or lock the agent (ssh-add -D/-x)
-                        — prefer a dedicated agent (ssh-add -c/-h) for
-                        untrusted code.
+  --ssh-agent           Forward the host SSH agent through a filtering
+                        proxy at /run/ssh-agent.sock (read-only,
+                        $SSH_AUTH_SOCK preset). Identity listing,
+                        signing and OpenSSH session binding pass
+                        through; every other agent operation (adding or
+                        removing keys, ssh-add -D, locking with -x,
+                        smartcards) is refused locally. One signature at
+                        a time per sandbox: a second request while one
+                        is pending — including a hardware-token touch —
+                        fails immediately and cancels a pending approval
+                        dialog. The host agent's own key policy
+                        (ssh-add -c/-h constraints) still applies.
+  --ssh-agent-confirm   Implies --ssh-agent: require one approval from
+                        the host's askpass helper ($SSH_ASKPASS, else an
+                        installed ssh-askpass) per signature before it
+                        reaches the agent. The prompt names the key's
+                        SHA256 fingerprint; a missing helper fails the
+                        launch. The helper is resolved to an absolute
+                        host path — a bare name is a $PATH lookup only,
+                        never the current directory. A token touch or
+                        the host agent's own confirmation may still
+                        follow.
   --filter-output       Sanitize stdout/stderr on the host via a host-side PTY
                         filter. Strips dangerous ANSI escape sequences (OSC 52
                         clipboard writes, terminal queries, invisible text,

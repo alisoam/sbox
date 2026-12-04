@@ -27,6 +27,7 @@ import (
 func TestFilteredProxyLogConcurrentClose(t *testing.T) {
 	var output strings.Builder
 	log := &filteredProxyLog{
+		prefix:    "sbox-proxy: ",
 		sanitizer: outputfilter.NewSanitizer(false),
 		emit:      func(s string) { output.WriteString(s) },
 	}
@@ -62,6 +63,7 @@ func TestFilteredProxyLogCloseWithBlockedSink(t *testing.T) {
 	release := make(chan struct{})
 	var output strings.Builder
 	log := &filteredProxyLog{
+		prefix:    "sbox-proxy: ",
 		sanitizer: outputfilter.NewSanitizer(false),
 		emit: func(s string) {
 			close(entered)

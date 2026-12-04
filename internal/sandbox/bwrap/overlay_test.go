@@ -2,6 +2,7 @@ package bwrap
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -210,6 +211,73 @@ func TestBuildOverlayShareNet(t *testing.T) {
 		t.Error("staging must not unshare net when the launch shares it")
 	}
 	requireArgv(t, l.Argv, "--share-net")
+}
+
+// TestBuildOverlayAgentSocket pins how the --ssh-agent proxy socket
+// rides along in BOTH overlay modes: a path-based runtime mount like
+// /run/proxy.sock, staged from a private staging path (never the
+// original host pathname, which even a read-only host-root mirror can
+// follow through renames) — and in single mode an ordinary --ro-bind.
+func TestBuildOverlayAgentSocket(t *testing.T) {
+	dir := t.TempDir()
+	agentL, err := net.Listen("unix", filepath.Join(dir, "agent.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agentL.Close()
+	agent := filepath.Join(dir, "agent.sock")
+
+	agentOps := func(spec *sandbox.Spec) {
+		// Insert as the supervisor's BuildSpec would (before the user
+		// binds, after the system mounts).
+		ops := make([]sandbox.Op, 0, len(spec.Ops)+2)
+		for _, op := range spec.Ops {
+			ops = append(ops, op)
+			if _, ok := op.(sandbox.Mount); ok && op.(sandbox.Mount).Dst == "/tmp" {
+				ops = append(ops, sandbox.Mount{Src: agent, Dst: "/run/ssh-agent.sock"})
+			}
+		}
+		spec.Ops = ops
+	}
+
+	t.Run("staged", func(t *testing.T) {
+		spec, _, _, _, _ := overlaySpec(t)
+		agentOps(spec)
+		p := New(fakeBwrap(t, "exit 0"))
+		p.Caps = overlayCaps()
+		l, err := p.Build(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// staged from a private path, then re-bound to the fixed
+		// in-sandbox destination; the host pathname never appears as a
+		// staging SOURCE.
+		requireArgv(t, l.Argv, "--ro-bind", agent, fmt.Sprintf(stageMountFmt, 1))
+		requireArgv(t, l.Argv, "--ro-bind", fmt.Sprintf(stageMountFmt, 1), "/run/ssh-agent.sock")
+	})
+
+	t.Run("single", func(t *testing.T) {
+		spec, _, src, srcFD, _ := overlaySpec(t)
+		agentOps(spec)
+		spec.OverlayStoreSize = 0
+		spec.Ops = []sandbox.Op{
+			sandbox.ProcFS{Path: "/proc"},
+			sandbox.DevFS{Path: "/dev"},
+			sandbox.Mount{Src: agent, Dst: "/run/ssh-agent.sock"},
+			sandbox.PathOverlay{Src: src, Dst: src},
+		}
+		p := New(fakeBwrap(t, "exit 0"))
+		p.Caps = overlayCaps()
+		p.Caps.TmpOverlay = true
+		_ = srcFD
+		l, err := p.Build(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireArgv(t, l.Argv, "--ro-bind", agent, "/run/ssh-agent.sock")
+		requireArgv(t, l.Argv, "--overlay-src", src,
+			"--tmp-overlay", src)
+	})
 }
 
 func TestBuildOverlayFailClosed(t *testing.T) {

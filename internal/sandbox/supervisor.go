@@ -1,7 +1,10 @@
 package sandbox
 
 // Each Run owns a private work directory, the in-process proxy and its
-// denial self-test, seccomp validation and the nested-userns probe,
+// denial self-test, the filtering SSH agent proxy (internal/sshagent,
+// started for --ssh-agent at $WORK/agent.sock and closed on the child's
+// observed exit — pending approvals invalidated — before the PTY drain),
+// seccomp validation and the nested-userns probe,
 // pinned bind sources, backend launch, signal forwarding and cleanup.
 // Proxy credentials stay in memory; any launcher death takes the proxy
 // with it. The seccomp self-probe re-executes this binary before launch.
@@ -26,6 +29,7 @@ import (
 	"sbox/internal/outputfilter"
 	"sbox/internal/proxy"
 	"sbox/internal/seccomp"
+	"sbox/internal/sshagent"
 )
 
 // usernsFallbackNote is the once-a-day key for the --disable-userns
@@ -105,6 +109,12 @@ func (s *Supervisor) Run() int {
 	if s.Opts == nil {
 		s.Opts = &cliutil.Options{}
 	}
+	// --ssh-agent-confirm always enables the agent forward (ParseCLI
+	// applies the same implication for CLI runs; programmatic Options
+	// reach here without it).
+	if s.Opts.SSHAgentConfirm {
+		s.Opts.SSHAgent = true
+	}
 	terminal := outputfilter.IsTTY(os.Stdin) && (s.Opts.FilterOutput || outputfilter.InteractiveStdio())
 	// Fail fast, before anything spawns: an unrawable terminal stdin
 	// under --filter-output is a hard error (the cheap tcgetattr half
@@ -131,9 +141,10 @@ func (s *Supervisor) Run() int {
 	var (
 		work     string
 		proxySrv *proxy.Server
+		agentSrv *sshagent.Server
 		forwards *forwardGroup
-		proxyLog *filteredProxyLog  // --filter-output proxy log
-		pump     *outputfilter.Pump // interactive / --filter-output pty pump
+		flogs    []*filteredProxyLog // --filter-output decision logs (net proxy, agent filter)
+		pump     *outputfilter.Pump  // interactive / --filter-output pty pump
 		pinner   *bindpolicy.Pinner
 		held     []*os.File // parent copies of everything handed to the child
 		cmd      *exec.Cmd
@@ -150,13 +161,13 @@ func (s *Supervisor) Run() int {
 		// host terminal must be restored before anything below blocks
 		// (a raw terminal is unusable meanwhile). Restore termios and
 		// SIGWINCH, then close the pty before killing anything else.
-		// Also emit the last word of the sanitized proxy
-		// log (an unterminated tail stays pending in its sanitizer).
+		// Also emit the last word of the sanitized decision logs
+		// (an unterminated tail stays pending in its sanitizer).
 		if pump != nil {
 			pump.Close()
 		}
-		if proxyLog != nil {
-			proxyLog.close()
+		for _, l := range flogs {
+			l.close()
 		}
 		for _, f := range held {
 			f.Close()
@@ -184,6 +195,17 @@ func (s *Supervisor) Run() int {
 			// (these goroutines die with the launcher process anyway).
 			closed := make(chan struct{})
 			go func() { proxySrv.Close(); close(closed) }()
+			select {
+			case <-closed:
+			case <-time.After(3 * time.Second):
+			}
+		}
+		if agentSrv != nil {
+			// Same contract: cancel approvals (kill helpers), stop
+			// accepting, close client and upstream sockets — bounded in
+			// case something wedges.
+			closed := make(chan struct{})
+			go func() { agentSrv.Close(); close(closed) }()
 			select {
 			case <-closed:
 			case <-time.After(3 * time.Second):
@@ -284,13 +306,53 @@ func (s *Supervisor) Run() int {
 		return rc
 	}
 
-	agent := ""
+	agentMount := ""
 	if s.Opts.SSHAgent {
-		agent, err = AgentSocketPath()
+		agentUpstream, err := AgentSocketPath()
 		if err != nil {
 			warn(err.Error()) // fails loudly: never silently forward nothing
 			return 1
 		}
+		// The filtering agent proxy: the sandbox speaks to
+		// $WORK/agent.sock (mounted read-only at /run/ssh-agent.sock);
+		// the REAL host agent path is known to the proxy alone. Fail
+		// launch on any setup error — never fall back to mounting the
+		// host socket directly.
+		agentCfg := sshagent.Config{
+			Upstream: agentUpstream,
+			Verbose:  s.Opts.Verbose,
+			Logf:     s.decisionLog("sbox-sshagent: ", &flogs),
+		}
+		if s.Opts.SSHAgentConfirm {
+			// Resolved at startup, from the HOST environment only
+			// (sandbox --env overrides never reach this): a missing
+			// helper fails the launch instead of silently skipping
+			// approvals.
+			helper, herr := sshagent.ResolveAskpass(nil)
+			if herr != nil {
+				warn(herr.Error())
+				return 1
+			}
+			agentCfg.Confirm = &sshagent.ConfirmConfig{
+				Helper: helper,
+				Env:    os.Environ(),
+				Dir:    work, // trusted 0700 $WORK, not a sandbox-writable path
+			}
+			if s.Opts.Verbose {
+				warn("ssh-agent: per-signature approvals via " + helper)
+			}
+		}
+		agentSock := filepath.Join(work, "agent.sock")
+		agentSrv, err = sshagent.Listen(agentSock, agentCfg)
+		if err != nil {
+			warn(fmt.Sprintf("cannot start the ssh agent proxy: %v", err))
+			return 1
+		}
+		if err := WaitForSocket(agentSock, 5*time.Second); err != nil {
+			warn(fmt.Sprintf("the ssh agent proxy did not come up: %v", err))
+			return 1
+		}
+		agentMount = agentSock
 	}
 	if len(userBinds) > 0 && !caps.BindFD {
 		warn("note: this bwrap lacks --bind-fd — binds re-resolve their source path " +
@@ -398,23 +460,12 @@ func (s *Supervisor) Run() int {
 		if np == nil {
 			np = allow.NoProxyFromEnv(os.Getenv)
 		}
-		// Under --filter-output sanitize the proxy decision log too:
-		// errors can quote sandbox-supplied bytes. Diagnostics add CR
-		// before newlines while the host tty is raw.
-		logf := s.ProxyLogf
-		if s.Opts.FilterOutput {
-			proxyLog = &filteredProxyLog{
-				sanitizer: outputfilter.NewSanitizer(false),
-				emit:      outputfilter.EmitDiag,
-			}
-			logf = proxyLog.write
-		}
 		proxySrv, err = proxy.Listen(sock, proxy.Config{
 			Allows:   s.Allows,
 			Upstream: s.Upstream,
 			NoProxy:  np,
 			Verbose:  s.Opts.Verbose,
-			Logf:     logf,
+			Logf:     s.decisionLog("sbox-proxy: ", &flogs),
 		})
 		if err != nil {
 			warn(fmt.Sprintf("cannot start the network proxy: %v", err))
@@ -450,7 +501,7 @@ func (s *Supervisor) Run() int {
 		warn(fmt.Sprintf("cannot determine the current directory: %v", err))
 		return 1
 	}
-	spec, err := BuildSpec(s.Opts, cwd, sand, sock, s.Home, userBinds, overlays, agent, sshCfg, pinner, warn)
+	spec, err := BuildSpec(s.Opts, cwd, sand, sock, s.Home, userBinds, overlays, agentMount, sshCfg, pinner, warn)
 	if err != nil {
 		warn(err.Error())
 		return 1
@@ -637,6 +688,9 @@ func (s *Supervisor) Run() int {
 	// a --net forward could otherwise reach the configured host
 	// destination while output is still draining (the group's context
 	// closes live relay connections, so this cannot block on streams).
+	// The agent filter closes next for the same reason: approvals are
+	// invalidated (pending dialogs killed), accepting stops and live
+	// client/upstream sockets close before the PTY drain.
 	// The drain that follows matters too: pending PTY output often holds
 	// the diagnostic explaining why a run failed, up to half a second for
 	// a daemonized child that keeps the slave open.
@@ -644,6 +698,21 @@ func (s *Supervisor) Run() int {
 		if forwards != nil {
 			forwards.close()
 			forwards = nil // teardown must not close it twice
+		}
+		if agentSrv != nil {
+			// Approvals are invalidated and sockets closed here —
+			// before the PTY drain — but the wait for handler
+			// goroutines stays bounded: a wedged client must not keep
+			// the launcher from restoring the host terminal. The work
+			// itself (helper kill, socket close) already ran inside
+			// Close's once; only the wait can be left hanging.
+			closed := make(chan struct{})
+			go func() { agentSrv.Close(); close(closed) }()
+			select {
+			case <-closed:
+			case <-time.After(3 * time.Second):
+			}
+			agentSrv = nil
 		}
 		if pump != nil {
 			pump.Stop(500 * time.Millisecond)
@@ -720,6 +789,7 @@ func (s *Supervisor) Run() int {
 // sanitizer access: a blocked stderr must never hold up close. An in-flight
 // sink write can finish later; waiting and new records are dropped on close.
 type filteredProxyLog struct {
+	prefix    string
 	mu        sync.Mutex
 	emitMu    sync.Mutex
 	sanitizer *outputfilter.Sanitizer
@@ -735,7 +805,7 @@ func (l *filteredProxyLog) write(msg string) {
 		l.mu.Unlock()
 		return
 	}
-	text := l.sanitizer.Feed([]byte("sbox-proxy: " + msg + "\n"))
+	text := l.sanitizer.Feed([]byte(l.prefix + msg + "\n"))
 	l.mu.Unlock()
 	l.emit(text)
 }
@@ -750,6 +820,27 @@ func (l *filteredProxyLog) close() {
 		// touching the possibly blocked sink or draining waiting records.
 		l.sanitizer.Flush()
 	}
+}
+
+// decisionLog builds one subsystem's decision-log sink. The injected
+// ProxyLogf wins outright; otherwise --filter-output gets a sanitized
+// sink with the subsystem's prefix (errors can quote sandbox-supplied
+// bytes), and nil lets the subsystem apply its own verbose default.
+// Created sinks are collected in flogs for the teardown close.
+func (s *Supervisor) decisionLog(prefix string, flogs *[]*filteredProxyLog) func(string) {
+	if s.ProxyLogf != nil {
+		return s.ProxyLogf
+	}
+	if !s.Opts.FilterOutput {
+		return nil
+	}
+	l := &filteredProxyLog{
+		prefix:    prefix,
+		sanitizer: outputfilter.NewSanitizer(false),
+		emit:      outputfilter.EmitDiag,
+	}
+	*flogs = append(*flogs, l)
+	return l.write
 }
 
 // sigHub is the signal lifecycle. One goroutine drains the armed

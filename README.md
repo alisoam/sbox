@@ -76,7 +76,8 @@ Everything after the first positional (or `--`) is the sandboxed command.
 | `--ro-cwd` | Mount the current directory read-only (default: read-write). |
 | `--home` | Bind the real `$HOME` (default: private tmpfs home). |
 | `--gui` | Pass through Wayland (preferred) and X11 sockets. |
-| `--ssh-agent` | Forward `$SSH_AUTH_SOCK` read-only to `/run/ssh-agent.sock`. |
+| `--ssh-agent` | Forward the host SSH agent through a **filtering proxy** mounted read-only at `/run/ssh-agent.sock` (`$SSH_AUTH_SOCK` preset). Identity listing, signing and the OpenSSH session binding pass through to the host agent; every other operation — adding or removing keys (`ssh-add`/`-D`), locking (`-x`), smartcards — is refused **locally**, so the sandbox cannot mutate the shared agent. One signature at a time per sandbox (no queue): a second request while one is pending — including a hardware-token touch — or being approved fails immediately, and a pending approval dialog is canceled. The host agent's own key policy (a touch-required token, `ssh-add -c` confirmations, destination constraints) still applies on top. |
+| `--ssh-agent-confirm` | Implies `--ssh-agent`: additionally require one approval from the host's askpass helper (`$SSH_ASKPASS`, else an installed `ssh-askpass`) before each signature is forwarded — the prompt names the key's SHA256 fingerprint. The helper is resolved at startup to an absolute host path; a bare name is looked up on `$PATH` only — `$PATH` entries naming the current directory are refused (`exec.ErrDot`), so a checkout's local `ssh-askpass` never becomes the approval dialog. A missing helper fails the launch. Denial, timeout, sandbox exit, a canceled dialog or a client disconnect leaves the request unsigned; a token touch or the host agent's own confirmation may still follow. |
 | `--filter-output` | Sanitize stdout/stderr host-side through a PTY filter: strip dangerous ANSI escape sequences (OSC 52 clipboard writes, terminal queries, invisible text, cursor manipulation), keep text and safe SGR colors. Without it raw sandbox bytes reach your terminal — use it for untrusted work. |
 | `--strict-crlf` | With `--filter-output` (implied): additionally drop `\r` not followed by `\n`, defeating single-line overwrite spoofs. Breaks progress bars. |
 | `--upstream URL` | Chain egress through an upstream proxy: `http://`, `https://`, `socks5://`, `socks5h://` (userinfo supported). Default: `$SBOX_UPSTREAM`, else `$https_proxy`/`$HTTPS_PROXY`; empty string forces direct. `$NO_PROXY`/`$no_proxy` is honored when chaining (lowercase wins; it picks the route only — the allowlist still applies; network entries match literal IPs, internal *names* need `-a name!private` to survive the SSRF guard on the direct route). |
@@ -455,13 +456,32 @@ or silently falls back to a different workspace mode.
   note (that residual window is why the pinned form is preferred).
 - `--home` exposes the real `$HOME`: `~/.bashrc`, `~/.local/bin` and any agent
   sockets in it run with your full identity.
-- `--ssh-agent` lets *any* code in the sandbox sign with every key loaded in
-  the agent, i.e. authenticate as you wherever the network policy allows.
-  The read-only bind limits the socket file, **not the agent protocol**:
-  sandboxed code can equally strip all identities or lock the agent
-  (`ssh-add -D`/`-x`) — a DoS on your agent, not a key leak. Prefer a
-  dedicated agent holding only the needed key, loaded with `ssh-add -c`
-  (confirm each use) or `-h` (destination constraint), for untrusted work.
+- `--ssh-agent` grants **the signing authority of every key in the host
+  agent**: any code in the sandbox can authenticate as you wherever the
+  network policy allows. The sandbox gets a filtering proxy, not the
+  socket: identity listing, signing and OpenSSH session binding pass
+  through, while adding/removing keys (`ssh-add -D`), locking (`-x`) and
+  other agent management are refused locally — the shared agent's state
+  is not sandbox-writable. One signature at a time per sandbox, without
+  queuing: a second sign while another is pending (approval, a
+  hardware-token touch, or cleanup of a canceled dialog) fails
+  immediately and cancels a pending approval; the cutoff is arrival
+  order of complete, well-formed requests. Session bindings live on the
+  client connection's dedicated upstream, so destination constraints
+  (`ssh-add -h`) keep working through the proxy; a broken upstream ends
+  that connection. `--ssh-agent-confirm` adds one host askpass approval
+  per signature (prompt: the key's SHA256 fingerprint); the helper is
+  resolved to an absolute host path at startup — an explicit relative
+  `$SSH_ASKPASS` is anchored to the launcher's directory, a bare name
+  is a `$PATH` lookup only and never the current directory. A denial,
+  timeout, sandbox exit, canceled dialog or client disconnect leaves
+  the request unsigned — the disconnect is detected even while the
+  sandbox client's whole request pipeline is wedged behind the pending
+  approval (a session whose hangup watcher cannot operate is closed
+  rather than left without disconnect detection, and an approval that
+  lands after the disconnect is observed commits nothing). For
+  untrusted work, still prefer a dedicated agent holding only the
+  needed key with `ssh-add -c`/`-h`.
 - ssh destinations need `known_hosts`: with a tmpfs home and no interactive
   terminal, host-key prompting fails closed — pass
   `-r ~/.ssh/known_hosts` (or pin hosts in your own `~/.ssh/config`, which

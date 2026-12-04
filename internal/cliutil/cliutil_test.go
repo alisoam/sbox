@@ -105,7 +105,8 @@ func TestParseCLIFlags(t *testing.T) {
 		"--bind-socket", "/run/user/1000/bus",
 		"--overlay", "/proj", "--overlay", "/other/deep",
 		"--overlay-size", "512MiB",
-		"--ro-cwd", "--home", "--gui", "--ssh-agent", "--net", "-v", "--verbose", "--shell",
+		"--ro-cwd", "--home", "--gui", "--ssh-agent", "--ssh-agent-confirm",
+		"--net", "-v", "--verbose", "--shell",
 		"--upstream-insecure", "--no-seccomp", "--filter-output", "--strict-crlf",
 		"--", "curl", "-v", "example.com",
 	})
@@ -135,7 +136,8 @@ func TestParseCLIFlags(t *testing.T) {
 		got  bool
 	}{
 		{"RoCwd", opts.RoCwd}, {"Home", opts.Home}, {"Gui", opts.Gui},
-		{"SSHAgent", opts.SSHAgent}, {"StrictCrlf", opts.StrictCrlf},
+		{"SSHAgent", opts.SSHAgent}, {"SSHAgentConfirm", opts.SSHAgentConfirm},
+		{"StrictCrlf", opts.StrictCrlf},
 		{"Net", opts.Net}, {"Verbose", opts.Verbose}, {"Shell", opts.Shell},
 		{"UpstreamInsecure", opts.UpstreamInsecure}, {"NoSeccomp", opts.NoSeccomp},
 		{"FilterOutput", opts.FilterOutput},
@@ -260,6 +262,30 @@ func TestParseCLIStrictCrlfImpliesFilterOutput(t *testing.T) {
 	}
 }
 
+func TestParseCLISSHAgentConfirmImpliesAgent(t *testing.T) {
+	// --ssh-agent-confirm is a --ssh-agent MODE: one confirmation makes
+	// no sense without the filtered agent forward.
+	opts, _ := parseOK(t, []string{"--ssh-agent-confirm", "--", "sh"})
+	if !opts.SSHAgentConfirm || !opts.SSHAgent {
+		t.Errorf("SSHAgentConfirm = %v SSHAgent = %v, want true/true", opts.SSHAgentConfirm, opts.SSHAgent)
+	}
+	// Explicit --ssh-agent stays set without the confirm mode.
+	opts, _ = parseOK(t, []string{"--ssh-agent", "--", "sh"})
+	if !opts.SSHAgent || opts.SSHAgentConfirm {
+		t.Errorf("SSHAgent = %v SSHAgentConfirm = %v, want true/false", opts.SSHAgent, opts.SSHAgentConfirm)
+	}
+	// The flag is boolean: no value form, no OptsWithValue entry.
+	if _, _, err := ParseCLI([]string{"--ssh-agent-confirm=1"}); err == nil ||
+		!strings.HasPrefix(err.Error(), `argument --ssh-agent-confirm: ignored explicit argument`) {
+		t.Errorf("attached value: err = %v, want the ignored-argument error", err)
+	}
+	for _, o := range OptsWithValue {
+		if o == "--ssh-agent-confirm" {
+			t.Error("--ssh-agent-confirm must not appear in OptsWithValue (it takes no value)")
+		}
+	}
+}
+
 func TestParseCLIErrors(t *testing.T) {
 	cases := []struct {
 		argv []string
@@ -337,9 +363,11 @@ func TestUsage(t *testing.T) {
 		"options:",
 		"-a, --allow HOST", // argparse renders the metavar once, after the long form
 		"--ssh-agent",
+		"--ssh-agent-confirm",
 		"--strict-crlf",
 		"Examples:\n  sbox -a pypi.org",
 		"--net drops the proxy and shares the host network namespace instead.",
+		"--ssh-agent-confirm implies --ssh-agent",
 	} {
 		if !strings.Contains(Usage, want) {
 			t.Errorf("Usage missing %q", want)

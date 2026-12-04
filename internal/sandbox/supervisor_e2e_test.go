@@ -9,6 +9,7 @@ package sandbox_test
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -199,6 +200,57 @@ func TestSupervisorWorkDirShape(t *testing.T) {
 		t.Errorf("ssh_config %q is not inside $WORK %q", insp.sshCfg, work)
 	}
 	requireEmptyDirE2E(t, sup.TempRoot)
+}
+
+// TestSupervisorSSHAgentE2E drives the REAL bwrap provider against the
+// shim with --ssh-agent: the recorded launch argv must bind the
+// supervisor's FILTERING proxy socket ($WORK/agent.sock) — never the
+// real host agent path — read-only at /run/ssh-agent.sock.
+func TestSupervisorSSHAgentE2E(t *testing.T) {
+	sup, rec := newBwrapSupervisor(t)
+	agentDir, err := os.MkdirTemp("", "sboxag.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(agentDir) })
+	agentSock := mustSocketE2E(t, filepath.Join(agentDir, "real-agent.sock"))
+	t.Setenv("SSH_AUTH_SOCK", agentSock)
+	sup.Opts.SSHAgent = true
+
+	if rc := sup.Run(); rc != 42 {
+		t.Fatalf("rc = %d, want 42", rc)
+	}
+	requireEmptyDirE2E(t, sup.TempRoot) // $WORK (with agent.sock) removed
+
+	data, err := os.ReadFile(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	args := strings.Split(strings.TrimSpace(got), "\n")
+	for i := 0; i+2 < len(args); i++ {
+		if args[i] == "--ro-bind" && args[i+2] == "/run/ssh-agent.sock" {
+			src := args[i+1]
+			if filepath.Base(src) != "agent.sock" || filepath.Base(filepath.Dir(src)) == "tmp" {
+				t.Errorf("agent mount source = %q, want the $WORK proxy socket (beside net.sock)", src)
+			}
+			if src == agentSock {
+				t.Errorf("the REAL agent path %q is mounted into the sandbox", agentSock)
+			}
+			return
+		}
+	}
+	t.Errorf("no /run/ssh-agent.sock bind in the argv:\n%s", got)
+}
+
+func mustSocketE2E(t *testing.T, path string) string {
+	t.Helper()
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("socket %s: %v", path, err)
+	}
+	t.Cleanup(func() { l.Close() })
+	return path
 }
 
 // TestSupervisorOverlayEndToEnd drives the REAL bwrap provider against a

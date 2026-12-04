@@ -5,7 +5,10 @@
 // spellings; swapping bwrap for a pure-Go clone() backend later means
 // writing that one package), and BuildSpec, which defines launch policy: the cleared environment, the system
 // mounts, the proxy-env branch vs the --share-net branch, --home's
-// pinned realpath, gui, ssh-agent, the fd-validated cwd mount emitted
+// pinned realpath, gui, the ssh-agent forward (the supervisor's
+// filtering proxy socket at $WORK/agent.sock, mounted read-only at
+// /run/ssh-agent.sock — internal/sshagent owns the real agent path),
+// the fd-validated cwd mount emitted
 // BEFORE the user binds, --chdir, and the in-sandbox bridge script.
 //
 // Optional -L/-R TCP forwards use dedicated filesystem Unix sockets and fixed
@@ -436,8 +439,11 @@ func SystemMounts() []Op {
 // Unix socket path; home the $HOME the launcher resolved; userBinds the
 // validated (flag, realpath, fd) triples from bindpolicy.CheckBindPaths;
 // overlays the validated (realpath, fd) pairs from
-// bindpolicy.CheckOverlays; agent the resolved agent socket ("" when not
-// forwarding); sshCfg the generated ssh_config path (proxied mode only,
+// bindpolicy.CheckOverlays; agent the host-side source of the in-sandbox
+// SSH agent socket ("" when not forwarding) — the supervisor's
+// FILTERING agent proxy listener at $WORK/agent.sock, never the real
+// host agent (its path is known to the proxy alone; internal/sshagent);
+// sshCfg the generated ssh_config path (proxied mode only,
 // "" otherwise); pinner the bind-policy pin cache (nil ⇒ path-based
 // mounts). warn receives advisory notes and warnings. Fatal errors (a
 // refused --home pin, a raced cwd) come back as error — the launch
@@ -564,9 +570,12 @@ func BuildSpec(opts *cliutil.Options, cwd, sand, sock, home string,
 
 	if agent != "" {
 		// One socket file, read-only — connect() works through a
-		// ro-bind (same trick as /run/proxy.sock). Fixed path inside,
-		// because the host path is usually under /run/user/<uid>, which
-		// stays hidden.
+		// ro-bind (same trick as /run/proxy.sock). The source is the
+		// supervisor's FILTERING agent proxy (internal/sshagent), not
+		// the real host agent: the sandbox's agent operations are
+		// policy-filtered host-side. Fixed path inside, because the
+		// host path is usually under /run/user/<uid>, which stays
+		// hidden.
 		ops = append(ops,
 			Mount{Src: agent, Dst: "/run/ssh-agent.sock"},
 			Setenv{"SSH_AUTH_SOCK", "/run/ssh-agent.sock"},
